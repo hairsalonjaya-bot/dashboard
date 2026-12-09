@@ -1146,6 +1146,30 @@ function renderYearly() {
       <td class="py-2 px-3 text-right text-sm tabular text-red-500">+${x.pct.toFixed(1)}%</td>
       <td class="py-2 px-3 text-right text-sm tabular font-bold text-red-600">+${fmt(x.diff)}</td>
     </tr>`).join('');
+    // 生活費 増減バランス（全項目）：経費 増減バランスと同じ形式。月平均はその年の生活データがある月数で割る
+    function lifeDataMonths(y){
+      if(!y) return pMs.length;
+      const yr=Number(y), set=new Set();
+      rawData.life.forEach(r=>{ if(Number(r.year)===yr&&lifeExpCats2.includes(r.category)){ const mi=monthIdx(r.month); if(pMs.includes(mi)) set.add(mi); } });
+      return set.size || pMs.length;
+    }
+    const lLifeMonths=lifeDataMonths(ly2), pLifeMonths=lifeDataMonths(py2);
+    const lfAvgL=v=>v/lLifeMonths, lfAvgP=v=>v/pLifeMonths;
+    const lifeTotalUp=lifeUpItems.reduce((s,x)=>s+x.diff,0), lifeTotalDown=lifeDownItems.reduce((s,x)=>s+x.diff,0), lifeNet=lifeTotalUp+lifeTotalDown;
+    const lifeSumPv=lifeItemChanges.reduce((s,x)=>s+x.pv,0), lifeSumLv=lifeItemChanges.reduce((s,x)=>s+x.lv,0);
+    const lifeAvgUp=lifeUpItems.reduce((s,x)=>s+lfAvgL(x.lv)-lfAvgP(x.pv),0);
+    const lifeAvgDown=lifeDownItems.reduce((s,x)=>s+lfAvgL(x.lv)-lfAvgP(x.pv),0);
+    const lifeAvgNet=lfAvgL(lifeSumLv)-lfAvgP(lifeSumPv);
+    const lifeBalanceRows=[...lifeItemChanges].sort((a,b)=>b.diff-a.diff).map(x=>{
+      const isUp=x.diff>0, ad=lfAvgL(x.lv)-lfAvgP(x.pv);
+      return `<tr class="border-t border-gray-100 dark:border-gray-700">
+        <td class="py-1.5 px-3 text-xs">${x.item}</td>
+        <td class="py-1.5 px-3 text-right text-xs tabular text-gray-400">${fmt(x.pv)}${avgSub(lfAvgP(x.pv))}</td>
+        <td class="py-1.5 px-3 text-right text-xs tabular">${fmt(x.lv)}${avgSub(lfAvgL(x.lv))}</td>
+        <td class="py-1.5 px-3 text-right text-xs tabular font-bold ${isUp?'text-red-500':'text-emerald-600'}">${isUp?'+':''}${fmt(x.diff)}${avgSub(ad, isUp?'text-red-400':'text-emerald-500', true)}</td>
+        <td class="py-1.5 px-3 text-right text-xs ${isUp?'text-red-400':'text-emerald-500'}">${isUp?'+':''}${x.pct.toFixed(1)}%</td>
+      </tr>`;
+    }).join('');
     const lifeDownRows=lifeDownItems.slice(0,5).map((x,i)=>`<tr class="border-t border-gray-100 dark:border-gray-700">
       <td class="py-2 px-3 text-xs text-gray-400">${i+1}</td>
       <td class="py-2 px-3 text-sm font-medium">${x.item}</td>
@@ -1358,6 +1382,50 @@ function renderYearly() {
                   </table>
                 </div>
               </div>`:''}
+            </div>
+          </div>`:''}
+
+          ${py2&&lifeItemChanges.length>0?`<div>
+            <div class="text-xs font-bold text-gray-600 dark:text-gray-300 mb-2">⚖️ 生活費 増減バランス（全項目）</div>
+            <div class="grid grid-cols-3 gap-3 mb-3">
+              <div class="rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 p-3 text-center">
+                <div class="text-xs text-red-500 mb-1">増加した生活費 合計</div>
+                <div class="text-base font-bold text-red-600">+${fmt(lifeTotalUp)}</div>
+                <div class="text-xs text-red-400">月平均 ${lifeAvgUp>0?'+':''}${fmt(lifeAvgUp)}</div>
+                <div class="text-xs text-gray-400">${lifeUpItems.length}項目</div>
+              </div>
+              <div class="rounded-lg bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 p-3 text-center">
+                <div class="text-xs text-emerald-600 mb-1">削減できた生活費 合計</div>
+                <div class="text-base font-bold text-emerald-600">${fmt(lifeTotalDown)}</div>
+                <div class="text-xs text-emerald-500">月平均 ${lifeAvgDown>0?'+':''}${fmt(lifeAvgDown)}</div>
+                <div class="text-xs text-gray-400">${lifeDownItems.length}項目</div>
+              </div>
+              <div class="rounded-lg ${lifeNet<=0?'bg-emerald-50 dark:bg-emerald-900/20 border-emerald-200 dark:border-emerald-800':'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800'} border p-3 text-center">
+                <div class="text-xs ${lifeNet<=0?'text-emerald-600':'text-red-500'} mb-1">差引 ネット</div>
+                <div class="text-base font-bold ${lifeNet<=0?'text-emerald-600':'text-red-500'}">${lifeNet>0?'+':''}${fmt(lifeNet)}</div>
+                <div class="text-xs ${lifeAvgNet<=0?'text-emerald-500':'text-red-400'}">月平均 ${lifeAvgNet>0?'+':''}${fmt(lifeAvgNet)}</div>
+                <div class="text-xs text-gray-400">${lifeNet<=0?'生活費削減✅':'生活費増加⚠️'}</div>
+              </div>
+            </div>
+            <div class="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700">
+              <table class="w-full">
+                <thead><tr class="bg-gray-50 dark:bg-gray-700/50 text-xs text-gray-500">
+                  <th class="py-2 px-3 text-left">項目</th>
+                  <th class="py-2 px-3 text-right">${py2}年</th>
+                  <th class="py-2 px-3 text-right">${ly2}年</th>
+                  <th class="py-2 px-3 text-right">増減額</th>
+                  <th class="py-2 px-3 text-right">増減率</th>
+                </tr></thead>
+                <tbody>${lifeBalanceRows}</tbody>
+                <tfoot><tr class="border-t-2 border-gray-300 dark:border-gray-500 bg-gray-50 dark:bg-gray-700/50">
+                  <td class="py-2 px-3 text-xs font-bold">合計</td>
+                  <td class="py-2 px-3 text-right text-xs tabular font-bold">${fmt(lifeSumPv)}${avgSub(lfAvgP(lifeSumPv),'text-gray-500')}</td>
+                  <td class="py-2 px-3 text-right text-xs tabular font-bold">${fmt(lifeSumLv)}${avgSub(lfAvgL(lifeSumLv),'text-gray-500')}</td>
+                  <td class="py-2 px-3 text-right text-xs tabular font-bold ${lifeNet<=0?'text-emerald-600':'text-red-500'}">${lifeNet>0?'+':''}${fmt(lifeNet)}${avgSub(lifeAvgNet, lifeAvgNet<=0?'text-emerald-500':'text-red-400', true)}</td>
+                  <td></td>
+                </tr>
+                <tr><td colspan="5" class="py-1.5 px-3 text-[10px] text-gray-400">※ 月平均＝期間合計 ÷ データのある月数（${py2}年: ${pLifeMonths}ヶ月 / ${ly2}年: ${lLifeMonths}ヶ月）。両年にデータがある項目のみ</td></tr></tfoot>
+              </table>
             </div>
           </div>`:''}
 
