@@ -161,7 +161,7 @@ function loadFromCloud() {
   const cb = '_cb_' + Date.now();
   window[cb] = function(d) {
     localStorage.setItem('dashboard_cache', JSON.stringify(d));
-    rawData = withNu(d);
+    rawData = d;
     render();
     document.getElementById('loadingOverlay').classList.add('hidden');
     document.getElementById('syncBtn').textContent = '✅ 完了';
@@ -246,7 +246,7 @@ function renderBiz(m) {
 // ・一括：販売日の月に「価格＋オプション−値引き」を売上、仕入れも販売日の月
 // ・サブスク：契約開始月〜契約終了月の前月まで（更新分も含む）毎月「月額」を売上。仕入れは販売日の月
 // ダッシュボードでは今月までを実績として計上し、今月より先のサブスクは「予定」として別に表示
-// NUの売上と仕入れは事業の「売上」「仕入:ウィッグ」に項目名「NUウィッグ」で自動合算
+// NUの売上・仕入れは事業管理の売上・経費には合算しない（このタブだけで表示）
 const NU_COLOR = '#C0418A';
 function nuYM(str) { // 'YYYY-MM' / 'YYYY-MM-DD' → 年*12+月index
   const m = String(str || '').match(/^(\d{4})-(\d{1,2})/);
@@ -298,23 +298,6 @@ function nuMonthly(year, list) {
   ms.forEach(m => { m.sales = m.upfront + m.sub - m.discount; m.profit = m.sales - m.cost; });
   return ms;
 }
-// NUのデータを事業データ（売上・仕入:ウィッグ）に合算したコピーを返す（実績のみ）
-function withNu(d) {
-  if (!d || !Array.isArray(d.nu) || !d.nu.length) return d;
-  const agg = {};
-  nuSales(d).forEach(s => nuEntries(s).forEach(e => {
-    if (e.future) return;
-    const a = agg[e.key] = agg[e.key] || { year: e.year, mi: e.mi, sales: 0, cost: 0 };
-    a.sales += e.upfront + e.sub - e.discount; a.cost += e.cost;
-  }));
-  const extra = [];
-  Object.values(agg).forEach(a => {
-    if (a.sales) extra.push({ year: a.year, month: MONTHS[a.mi], category: '売上', item: 'NUウィッグ', amount: a.sales, _nu: true });
-    if (a.cost) extra.push({ year: a.year, month: MONTHS[a.mi], category: '仕入:ウィッグ', item: 'NUウィッグ', amount: a.cost, _nu: true });
-  });
-  return { ...d, biz: (d.biz || []).concat(extra) };
-}
-
 function nuHTML() {
   const y = state.year, all = nuSales();
   if (!all.length) {
@@ -431,7 +414,7 @@ function nuHTML() {
       <th class="${thl}">販売日</th><th class="${thl}">顧客</th><th class="${thl}">カテゴリ</th><th class="${thl}">商品</th><th class="${thl}">区分</th>
       <th class="${th}">価格</th><th class="${th}">オプション</th><th class="${th}">値引き</th><th class="${th}">仕入れ</th><th class="${th}">サブスク</th><th class="${th}">利益</th><th class="${th}">${y}年の売上</th>
     </tr></thead><tbody>${dRows || '<tr><td colspan="12" class="py-6 text-center text-sm text-gray-400">この年のデータはありません</td></tr>'}</tbody></table>
-    <div class="px-4 py-2 text-[10px] text-gray-400 leading-relaxed">※ NU売上管理アプリと同じ計上ルール：一括は販売月に「価格＋オプション−値引き」、サブスクは契約期間中の毎月に月額（更新分を含む）、仕入れは販売月。今月より先のサブスクは「予定」として売上には入れていません。<br>※ NUの売上・仕入れは事業管理の売上・変動費（仕入:ウィッグ）にも「NUウィッグ」として合算されています${hasPrev ? '' : '。前年データがないため前年比は表示されません'}</div>
+    <div class="px-4 py-2 text-[10px] text-gray-400 leading-relaxed">※ NU売上管理アプリと同じ計上ルール：一括は販売月に「価格＋オプション−値引き」、サブスクは契約期間中の毎月に月額（更新分を含む）、仕入れは販売月。今月より先のサブスクは「予定」として売上には入れていません。<br>※ NUの売上・仕入れは事業管理の売上・経費には合算していません（このタブだけの集計です）${hasPrev ? '' : '。前年データがないため前年比は表示されません'}</div>
   </div>`;
 }
 
@@ -1894,7 +1877,7 @@ function renderYearly() {
 
 // === INIT ===
 const cached = localStorage.getItem('dashboard_cache');
-if (cached) { try { rawData = withNu(JSON.parse(cached)); } catch(e) {} }
+if (cached) { try { rawData = JSON.parse(cached); } catch(e) {} }
 
 const yearSelect = document.getElementById('yearSelect');
 for (let y=2024;y<=2030;y++){const o=document.createElement('option');o.value=y;o.textContent=y+'年';if(y===state.year)o.selected=true;yearSelect.appendChild(o);}
