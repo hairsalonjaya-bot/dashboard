@@ -241,58 +241,68 @@ function renderBiz(m) {
 }
 
 // ======== NUウィッグ ========
-// スプレッドシート「NUウィッグ」シート（1販売1行）：年｜月｜商品｜区分（一括/サブスク）｜価格｜割引｜仕入｜月額｜回数｜メモ
-// ・一括：価格・割引・仕入をその月に計上
-// ・サブスク：契約月に価格（初期費用、なければ0）・割引・仕入を計上し、月額を契約月から「回数」ヶ月分、毎月自動で計上
-//   回数が空欄なら継続中として今月まで計上。どちらも今月より先の月は計上しない（実績のみ）
-// NUの売上（割引後）は事業の「売上」、仕入は「仕入:ウィッグ」に自動で合算される（項目名「NUウィッグ」）
+// データ元：NU売上管理アプリ → スプレッドシート「NUウィッグ」シート（Apps Script 経由で rawData.nu に入る）
+// 計上ルールは NU売上管理アプリと同じ：
+// ・一括：販売日の月に「価格＋オプション−値引き」を売上、仕入れも販売日の月
+// ・サブスク：契約開始月〜契約終了月（更新分も含む）に毎月「月額」を売上。仕入れは販売日の月
+// ダッシュボードでは今月までを実績として計上し、今月より先のサブスクは「予定」として別に表示
+// NUの売上と仕入れは事業の「売上」「仕入:ウィッグ」に項目名「NUウィッグ」で自動合算
 const NU_COLOR = '#C0418A';
-function nuMonthIdx(m) {
-  if (m === null || m === undefined || m === '') return -1;
-  if (typeof m === 'number') return m >= 1 && m <= 12 ? m - 1 : -1;
-  const s = String(m).trim();
-  const n = s.match(/^(\d{1,2})(月)?$/);
-  if (n) { const v = Number(n[1]); return v >= 1 && v <= 12 ? v - 1 : -1; }
-  const d = new Date(s); return isNaN(d) ? MONTHS.indexOf(s) : d.getMonth();
+function nuYM(str) { // 'YYYY-MM' / 'YYYY-MM-DD' → 年*12+月index
+  const m = String(str || '').match(/^(\d{4})-(\d{1,2})/);
+  return m ? Number(m[1]) * 12 + Number(m[2]) - 1 : null;
 }
-function nuContracts(src) {
-  return ((src || rawData).nu || []).map((r, idx) => {
-    const type = String(r.type || '').indexOf('サブスク') >= 0 ? 'サブスク' : '一括';
-    return { idx, year: Number(r.year), mi: nuMonthIdx(r.month), product: String(r.product || 'その他').trim() || 'その他', type,
-      price: Number(r.price) || 0, discount: Number(r.discount) || 0, cost: Number(r.cost) || 0,
-      monthly: Number(r.monthly) || 0, count: Number(r.count) || 0, memo: String(r.memo || '') };
-  }).filter(c => c.year && c.mi >= 0);
+function nuNowKey() { const n = new Date(); return n.getFullYear() * 12 + n.getMonth(); }
+function nuSales(src) {
+  return ((src || rawData).nu || []).map(r => {
+    const key = nuYM(r.date);
+    const subPrice = Number(r.subPrice) || 0;
+    const isSub = r.purchaseType === 'サブスク' && subPrice > 0 && !!r.subStart;
+    return { id: String(r.id || ''), date: String(r.date || ''), key, year: key === null ? 0 : Math.floor(key / 12), mi: key === null ? -1 : key % 12,
+      customer: String(r.customer || ''), category: String(r.category || ''), product: String(r.product || 'その他') || 'その他',
+      type: isSub ? 'サブスク' : '一括', isSub, price: Number(r.price) || 0, optionName: String(r.optionName || ''), optionPrice: Number(r.optionPrice) || 0,
+      discount: Number(r.discount) || 0, cost: Number(r.cost) || 0, subPrice, subStart: String(r.subStart || ''), subEnd: String(r.subEnd || ''),
+      renewals: Array.isArray(r.renewals) ? r.renewals : [] };
+  }).filter(s => s.key !== null);
 }
-// 契約1件を「年・月ごとの計上」に展開
-function nuEntries(c) {
-  const now = new Date(), nowKey = now.getFullYear() * 12 + now.getMonth();
-  const startKey = c.year * 12 + c.mi;
-  const out = [];
-  if (startKey <= nowKey) out.push({ key: startKey, upfront: c.price, sub: 0, discount: c.discount, cost: c.cost });
-  if (c.type === 'サブスク' && c.monthly > 0) {
-    const endKey = c.count > 0 ? Math.min(startKey + c.count - 1, nowKey) : nowKey;
-    for (let k = startKey; k <= endKey; k++) {
-      const e = out.find(x => x.key === k);
-      if (e) e.sub += c.monthly; else out.push({ key: k, upfront: 0, sub: c.monthly, discount: 0, cost: 0 });
-    }
-  }
-  return out.map(e => ({ ...e, year: Math.floor(e.key / 12), mi: e.key % 12 }));
+// サブスクの入金月（更新分も含む）
+function nuSubKeys(s) {
+  if (!s.isSub) return [];
+  const ranges = [[s.subStart, s.subEnd], ...s.renewals.map(r => [r.start, r.end])];
+  const keys = [];
+  ranges.forEach(([a, b]) => { const ka = nuYM(a), kb = nuYM(b); if (ka === null || kb === null) return; for (let k = ka; k <= kb; k++) keys.push(k); });
+  return keys;
 }
-// 指定年の月別集計（12ヶ月）
-function nuMonthly(year, contracts) {
-  const ms = MONTHS.map(() => ({ upfront: 0, sub: 0, discount: 0, cost: 0, lump: 0, newSub: 0 }));
-  (contracts || nuContracts()).forEach(c => {
-    if (c.year === year) { if (c.type === 'サブスク') ms[c.mi].newSub++; else ms[c.mi].lump++; }
-    nuEntries(c).forEach(e => { if (e.year !== year) return; const m = ms[e.mi]; m.upfront += e.upfront; m.sub += e.sub; m.discount += e.discount; m.cost += e.cost; });
+// 1件を月ごとの計上に展開（future=今月より先）
+function nuEntries(s) {
+  const now = nuNowKey(), out = {};
+  const get = k => out[k] = out[k] || { key: k, upfront: 0, sub: 0, discount: 0, discountAll: 0, cost: 0, future: k > now };
+  const e = get(s.key);
+  if (!s.isSub) { e.upfront += s.price + s.optionPrice; e.discount += s.discount; }
+  e.discountAll += s.discount; e.cost += s.cost;
+  nuSubKeys(s).forEach(k => { get(k).sub += s.subPrice; });
+  return Object.values(out).map(x => ({ ...x, year: Math.floor(x.key / 12), mi: x.key % 12 }));
+}
+function nuMonthly(year, list) {
+  const ms = MONTHS.map(() => ({ upfront: 0, sub: 0, discount: 0, discountAll: 0, cost: 0, lump: 0, newSub: 0, plan: 0 }));
+  (list || nuSales()).forEach(s => {
+    if (s.year === year) { if (s.isSub) ms[s.mi].newSub++; else ms[s.mi].lump++; }
+    nuEntries(s).forEach(e => {
+      if (e.year !== year) return;
+      const m = ms[e.mi];
+      if (e.future) { m.plan += e.sub + e.upfront - e.discount; return; }
+      m.upfront += e.upfront; m.sub += e.sub; m.discount += e.discount; m.discountAll += e.discountAll; m.cost += e.cost;
+    });
   });
-  ms.forEach(m => { m.gross = m.upfront + m.sub; m.sales = m.gross - m.discount; m.profit = m.sales - m.cost; });
+  ms.forEach(m => { m.sales = m.upfront + m.sub - m.discount; m.profit = m.sales - m.cost; });
   return ms;
 }
-// NUのデータを事業データ（売上・仕入:ウィッグ）に合算したコピーを返す
+// NUのデータを事業データ（売上・仕入:ウィッグ）に合算したコピーを返す（実績のみ）
 function withNu(d) {
   if (!d || !Array.isArray(d.nu) || !d.nu.length) return d;
   const agg = {};
-  nuContracts(d).forEach(c => nuEntries(c).forEach(e => {
+  nuSales(d).forEach(s => nuEntries(s).forEach(e => {
+    if (e.future) return;
     const a = agg[e.key] = agg[e.key] || { year: e.year, mi: e.mi, sales: 0, cost: 0 };
     a.sales += e.upfront + e.sub - e.discount; a.cost += e.cost;
   }));
@@ -305,31 +315,34 @@ function withNu(d) {
 }
 
 function nuHTML() {
-  const y = state.year, all = nuContracts();
+  const y = state.year, all = nuSales();
   if (!all.length) {
     return `<div class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6 text-sm text-gray-600 dark:text-gray-300 leading-relaxed">
       <div class="text-base font-bold mb-2" style="color:${NU_COLOR}">💇 NUウィッグ</div>
-      まだNUウィッグのデータがありません。スプレッドシートの「NUウィッグ」シートに1販売1行で入力し、🔄読込を押してください。
-      <div class="mt-3 text-xs text-gray-500">列：年｜月｜商品｜区分（一括/サブスク）｜価格｜割引｜仕入｜月額｜回数｜メモ<br>
-      サブスクは契約時に1行だけ入力（月額と回数を入れると、毎月の売上に自動で振り分けます。回数が空欄なら継続中として今月まで計上）。</div></div>`;
+      まだNUウィッグのデータがありません。<br>
+      NU売上管理アプリで売上を登録すると、スプレッドシートの「NUウィッグ」シートに自動で送られ、ここに表示されます。<br>
+      今までのデータは、NU売上管理アプリの「☁️ 送信」ボタンでまとめて送れます。送ったあと、このページの🔄読込を押してください。</div>`;
   }
   const cur = nuMonthly(y, all), prev = nuMonthly(y - 1, all);
   const sum = (arr, k) => arr.reduce((s, m) => s + m[k], 0);
-  const S = sum(cur, 'sales'), D = sum(cur, 'discount'), C = sum(cur, 'cost'), P = S - C, R = S > 0 ? P / S : 0;
+  const S = sum(cur, 'sales'), DA = sum(cur, 'discountAll'), C = sum(cur, 'cost'), P = S - C, R = S > 0 ? P / S : 0, PL = sum(cur, 'plan');
   const pS = sum(prev, 'sales'), pP = sum(prev, 'profit');
-  const lump = sum(cur, 'lump'), newSub = sum(cur, 'newSub');
-  const now = new Date(), nowKey = now.getFullYear() * 12 + now.getMonth();
-  const activeSubs = all.filter(c => c.type === 'サブスク' && c.monthly > 0 && c.year * 12 + c.mi <= nowKey && (c.count <= 0 || c.year * 12 + c.mi + c.count - 1 >= nowKey)).length;
-  const hasPrev = prev.some(m => m.gross || m.cost);
+  const yearSales = all.filter(s => s.year === y);
+  const lump = yearSales.filter(s => !s.isSub).length, newSub = yearSales.filter(s => s.isSub).length;
+  const mens = yearSales.filter(s => s.category === 'メンズ').length, ladies = yearSales.filter(s => s.category === 'レディース').length;
+  const now = nuNowKey();
+  const activeSubs = all.filter(s => s.isSub && nuSubKeys(s).some(k => k >= now) && nuSubKeys(s).some(k => k <= now)).length;
+  const hasPrev = prev.some(m => m.sales || m.cost);
+  const minus = v => v ? '-' + fmt(v).slice(1) : '—';
 
-  // 月別表
   const td = 'py-2 px-3 text-right text-sm tabular whitespace-nowrap';
   const mRows = cur.map((m, i) => {
-    const r = m.sales > 0 ? m.profit / m.sales : null, empty = !m.gross && !m.cost;
-    return `<tr class="border-t border-gray-100 dark:border-gray-700 ${empty ? 'text-gray-300 dark:text-gray-600' : ''}">
+    const r = m.sales > 0 ? m.profit / m.sales : null, empty = !m.sales && !m.cost && !m.upfront;
+    return `<tr class="border-t border-gray-100 dark:border-gray-700 ${empty && !m.plan ? 'text-gray-300 dark:text-gray-600' : ''}">
       <td class="py-2 px-3 text-sm font-medium">${MONTHS[i]}</td>
-      <td class="${td}">${m.upfront ? fmt(m.upfront) : '—'}</td><td class="${td}">${m.sub ? fmt(m.sub) : '—'}</td>
-      <td class="${td} text-amber-600">${m.discount ? '-' + fmt(m.discount).slice(1) : '—'}</td>
+      <td class="${td}">${m.upfront ? fmt(m.upfront) : '—'}</td>
+      <td class="${td}">${m.sub ? fmt(m.sub) : m.plan ? `<span class="text-gray-400 text-xs">予定 ${fmt(m.plan)}</span>` : '—'}</td>
+      <td class="${td} text-amber-600">${minus(m.discount)}</td>
       <td class="${td} font-medium">${empty ? '—' : fmt(m.sales)}</td>
       <td class="${td} text-gray-500">${m.cost ? fmt(m.cost) : '—'}</td>
       <td class="${td} font-medium ${m.profit >= 0 ? 'text-emerald-600' : 'text-red-500'}">${empty ? '—' : fmt(m.profit)}</td>
@@ -337,56 +350,58 @@ function nuHTML() {
       <td class="${td} text-xs text-gray-500">${m.lump || m.newSub ? `一括${m.lump}・サブスク${m.newSub}` : '—'}</td></tr>`;
   }).join('');
 
-  // 商品別
+  // 商品別（カテゴリ＋商品）
   const prod = {};
-  all.forEach(c => {
-    const p = prod[c.product] = prod[c.product] || { lump: 0, sub: 0, sales: 0, discount: 0, cost: 0 };
-    if (c.year === y) { if (c.type === 'サブスク') p.sub++; else p.lump++; }
-    nuEntries(c).forEach(e => { if (e.year !== y) return; p.sales += e.upfront + e.sub - e.discount; p.discount += e.discount; p.cost += e.cost; });
+  all.forEach(s => {
+    const name = (s.category ? s.category + '｜' : '') + s.product;
+    const p = prod[name] = prod[name] || { lump: 0, sub: 0, sales: 0, discount: 0, cost: 0 };
+    if (s.year === y) { if (s.isSub) p.sub++; else p.lump++; }
+    nuEntries(s).forEach(e => { if (e.year !== y || e.future) return; p.sales += e.upfront + e.sub - e.discount; p.discount += e.discountAll; p.cost += e.cost; });
   });
   const pRows = Object.entries(prod).filter(([, p]) => p.sales || p.cost || p.lump || p.sub).sort((a, b) => b[1].sales - a[1].sales).map(([name, p]) => {
     const pr = p.sales - p.cost;
     return `<tr class="border-t border-gray-100 dark:border-gray-700">
-      <td class="py-2 px-3 text-sm font-medium">${name}</td><td class="${td} text-xs">一括${p.lump}・サブスク${p.sub}</td>
-      <td class="${td}">${fmt(p.sales)}</td><td class="${td} text-amber-600">${p.discount ? '-' + fmt(p.discount).slice(1) : '—'}</td>
+      <td class="py-2 px-3 text-sm font-medium whitespace-nowrap">${name}</td><td class="${td} text-xs">一括${p.lump}・サブスク${p.sub}</td>
+      <td class="${td}">${fmt(p.sales)}</td><td class="${td} text-amber-600">${minus(p.discount)}</td>
       <td class="${td} text-gray-500">${fmt(p.cost)}</td><td class="${td} font-medium ${pr >= 0 ? 'text-emerald-600' : 'text-red-500'}">${fmt(pr)}</td>
       <td class="${td} text-gray-500">${p.sales > 0 ? fmtPct(pr / p.sales) : '—'}</td></tr>`;
   }).join('');
 
-  // 販売明細（今年に計上があった契約・今年の契約）
-  const dRows = all.map(c => ({ c, es: nuEntries(c) })).filter(({ c, es }) => c.year === y || es.some(e => e.year === y))
-    .sort((a, b) => (b.c.year * 12 + b.c.mi) - (a.c.year * 12 + a.c.mi)).map(({ c, es }) => {
-      const received = es.reduce((s, e) => s + e.upfront + e.sub, 0);
-      const thisYear = es.filter(e => e.year === y).reduce((s, e) => s + e.upfront + e.sub - e.discount, 0);
-      const isSub = c.type === 'サブスク';
-      const contractTotal = isSub ? (c.count > 0 ? c.price + c.monthly * c.count : received) : c.price;
-      const profit = contractTotal - c.discount - c.cost;
-      const done = isSub && c.count > 0 ? es.filter(e => e.sub > 0).length : null;
+  // 販売明細（今年に販売・計上のあったもの）
+  const badge = (t, on) => `<span class="px-1.5 py-0.5 rounded text-[11px] ${on}">${t}</span>`;
+  const dRows = all.map(s => ({ s, es: nuEntries(s) })).filter(({ s, es }) => s.year === y || es.some(e => e.year === y && !e.future))
+    .sort((a, b) => b.s.date.localeCompare(a.s.date)).map(({ s, es }) => {
+      const thisYear = es.filter(e => e.year === y && !e.future).reduce((t, e) => t + e.upfront + e.sub - e.discount, 0);
+      const months = nuSubKeys(s).length, paid = nuSubKeys(s).filter(k => k <= now).length;
+      const total = s.isSub ? s.subPrice * months : s.price + s.optionPrice - s.discount;
+      const profit = total - s.cost;
+      const lastEnd = s.renewals.length ? s.renewals[s.renewals.length - 1].end : s.subEnd;
       return `<tr class="border-t border-gray-100 dark:border-gray-700 align-top">
-        <td class="py-2 px-3 text-xs whitespace-nowrap">${c.year}年${MONTHS[c.mi]}</td>
-        <td class="py-2 px-3 text-sm whitespace-nowrap">${c.product}</td>
-        <td class="py-2 px-3 text-xs whitespace-nowrap"><span class="px-1.5 py-0.5 rounded ${isSub ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300' : 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'}">${c.type}</span></td>
-        <td class="${td}">${c.price ? fmt(c.price) : '—'}</td>
-        <td class="${td} text-xs">${isSub ? `${fmt(c.monthly)} × ${c.count > 0 ? c.count + '回' : '継続'}${done !== null ? `<div class="text-[10px] text-gray-400">${done}/${c.count}回 計上済</div>` : ''}` : '—'}</td>
-        <td class="${td} text-amber-600">${c.discount ? '-' + fmt(c.discount).slice(1) : '—'}</td>
-        <td class="${td} text-gray-500">${c.cost ? fmt(c.cost) : '—'}</td>
-        <td class="${td}">${fmt(contractTotal - c.discount)}${isSub && c.count <= 0 ? '<div class="text-[10px] text-gray-400">今月までの入金</div>' : ''}</td>
-        <td class="${td} font-medium ${profit >= 0 ? 'text-emerald-600' : 'text-red-500'}">${fmt(profit)}</td>
-        <td class="${td} text-gray-500">${fmt(thisYear)}</td>
-        <td class="py-2 px-3 text-xs text-gray-500 min-w-[120px]">${c.memo}</td></tr>`;
+        <td class="py-2 px-3 text-xs whitespace-nowrap">${s.date}</td>
+        <td class="py-2 px-3 text-sm whitespace-nowrap">${s.customer || '—'}</td>
+        <td class="py-2 px-3 text-xs whitespace-nowrap">${s.category ? badge(s.category, s.category === 'メンズ' ? 'bg-sky-100 text-sky-700 dark:bg-sky-900/40 dark:text-sky-300' : 'bg-pink-100 text-pink-700 dark:bg-pink-900/40 dark:text-pink-300') : '—'}</td>
+        <td class="py-2 px-3 text-sm whitespace-nowrap">${s.product}</td>
+        <td class="py-2 px-3 text-xs whitespace-nowrap">${badge(s.type, s.isSub ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300' : 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300')}</td>
+        <td class="${td}">${s.price ? fmt(s.price) : '—'}</td>
+        <td class="${td} text-xs">${s.optionPrice || s.optionName ? `${s.optionName} ${s.optionPrice ? fmt(s.optionPrice) : ''}` : '—'}</td>
+        <td class="${td} text-amber-600">${minus(s.discount)}</td>
+        <td class="${td} text-gray-500">${s.cost ? fmt(s.cost) : '—'}</td>
+        <td class="${td} text-xs">${s.isSub ? `${fmt(s.subPrice)}/月<div class="text-[10px] text-gray-400">${s.subStart.slice(0, 7)}〜${lastEnd}（${paid}/${months}ヶ月）</div>` : '—'}</td>
+        <td class="${td} font-medium ${profit >= 0 ? 'text-emerald-600' : 'text-red-500'}">${fmt(profit)}${s.isSub ? '<div class="text-[10px] text-gray-400 font-normal">契約全体</div>' : ''}</td>
+        <td class="${td} text-gray-500">${fmt(thisYear)}</td></tr>`;
     }).join('');
 
   const yoy = (a, b) => b ? `<span class="text-xs ${a >= b ? 'text-emerald-600' : 'text-red-500'}">${a >= b ? '↑' : '↓'} ${Math.abs((a - b) / Math.abs(b) * 100).toFixed(1)}% 前年比</span>` : '<span class="text-xs text-gray-400">前年データなし</span>';
-  const th = 'py-2 px-3 text-right text-xs font-medium text-gray-500 whitespace-nowrap';
+  const th = 'py-2 px-3 text-right text-xs font-medium text-gray-500 whitespace-nowrap', thl = 'py-2 px-3 text-left text-xs font-medium text-gray-500 whitespace-nowrap';
   const box = 'bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700';
   return `
   <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-4">
-    ${kpiCard('NU売上（割引後）', fmt(S), yoy(S, pS))}
-    ${kpiCard('割引', fmt(D), '<span class="text-xs text-gray-400">売上から差し引き済み</span>', 'text-amber-600')}
-    ${kpiCard('仕入', fmt(C), '')}
+    ${kpiCard('NU売上', fmt(S), yoy(S, pS) + (PL ? `<div class="text-xs text-gray-400 mt-0.5">＋今後のサブスク予定 ${fmt(PL)}</div>` : ''))}
+    ${kpiCard('値引き', fmt(DA), '<span class="text-xs text-gray-400">一括分は売上から差引済み</span>', 'text-amber-600')}
+    ${kpiCard('仕入れ', fmt(C), '')}
     ${kpiCard('利益', fmt(P), yoy(P, pP), P >= 0 ? 'text-emerald-600' : 'text-red-500')}
     ${kpiCard('利益率', fmtPct(R), '')}
-    ${kpiCard('販売件数', `${lump + newSub}件`, `<span class="text-xs text-gray-500">一括${lump}・サブスク${newSub}（継続中${activeSubs}）</span>`)}
+    ${kpiCard('販売件数', `${lump + newSub}件`, `<span class="text-xs text-gray-500">一括${lump}・サブスク${newSub}（継続中${activeSubs}）<br>メンズ${mens}・レディース${ladies}</span>`)}
   </div>
   <div class="${box} p-4 mb-4">
     <div class="text-sm font-medium mb-2">月次推移（${y}年）</div>
@@ -396,46 +411,45 @@ function nuHTML() {
   <div class="${box} overflow-x-auto mb-4">
     <div class="text-sm font-medium p-4 pb-2">月別（${y}年）</div>
     <table class="w-full"><thead><tr class="bg-gray-50 dark:bg-gray-700/50">
-      <th class="py-2 px-3 text-left text-xs font-medium text-gray-500">月</th><th class="${th}">一括・初期費用</th><th class="${th}">サブスク月額</th><th class="${th}">割引</th><th class="${th}">売上（割引後）</th><th class="${th}">仕入</th><th class="${th}">利益</th><th class="${th}">利益率</th><th class="${th}">新規件数</th>
+      <th class="${thl}">月</th><th class="${th}">一括（価格＋オプション）</th><th class="${th}">サブスク月額</th><th class="${th}">値引き（一括）</th><th class="${th}">売上</th><th class="${th}">仕入れ</th><th class="${th}">利益</th><th class="${th}">利益率</th><th class="${th}">新規件数</th>
     </tr></thead><tbody>${mRows}</tbody>
     <tfoot><tr class="bg-gray-50 dark:bg-gray-700/50 border-t-2 border-gray-300 dark:border-gray-600 font-bold">
       <td class="py-2 px-3 text-sm">年間計</td><td class="${td}">${fmt(sum(cur, 'upfront'))}</td><td class="${td}">${fmt(sum(cur, 'sub'))}</td>
-      <td class="${td} text-amber-600">${D ? '-' + fmt(D).slice(1) : '—'}</td><td class="${td}">${fmt(S)}</td><td class="${td}">${fmt(C)}</td>
+      <td class="${td} text-amber-600">${minus(sum(cur, 'discount'))}</td><td class="${td}">${fmt(S)}</td><td class="${td}">${fmt(C)}</td>
       <td class="${td} ${P >= 0 ? 'text-emerald-600' : 'text-red-500'}">${fmt(P)}</td><td class="${td}">${fmtPct(R)}</td><td class="${td} text-xs">一括${lump}・サブスク${newSub}</td></tr></tfoot></table>
   </div>
   <div class="${box} overflow-x-auto mb-4">
     <div class="text-sm font-medium p-4 pb-2">商品別（${y}年）</div>
     <table class="w-full"><thead><tr class="bg-gray-50 dark:bg-gray-700/50">
-      <th class="py-2 px-3 text-left text-xs font-medium text-gray-500">商品</th><th class="${th}">新規件数</th><th class="${th}">売上（割引後）</th><th class="${th}">割引</th><th class="${th}">仕入</th><th class="${th}">利益</th><th class="${th}">利益率</th>
+      <th class="${thl}">商品</th><th class="${th}">新規件数</th><th class="${th}">売上</th><th class="${th}">値引き</th><th class="${th}">仕入れ</th><th class="${th}">利益</th><th class="${th}">利益率</th>
     </tr></thead><tbody>${pRows || '<tr><td colspan="7" class="py-6 text-center text-sm text-gray-400">この年のデータはありません</td></tr>'}</tbody></table>
   </div>
   <div class="${box} overflow-x-auto mb-4">
-    <div class="text-sm font-medium p-4 pb-2">販売明細（${y}年に契約・計上のあったもの）</div>
+    <div class="text-sm font-medium p-4 pb-2">販売明細（${y}年に販売・入金のあったもの）</div>
     <table class="w-full"><thead><tr class="bg-gray-50 dark:bg-gray-700/50">
-      <th class="py-2 px-3 text-left text-xs font-medium text-gray-500">契約月</th><th class="py-2 px-3 text-left text-xs font-medium text-gray-500">商品</th><th class="py-2 px-3 text-left text-xs font-medium text-gray-500">区分</th>
-      <th class="${th}">価格</th><th class="${th}">月額×回数</th><th class="${th}">割引</th><th class="${th}">仕入</th><th class="${th}">契約総額（割引後）</th><th class="${th}">利益</th><th class="${th}">${y}年の計上</th><th class="py-2 px-3 text-left text-xs font-medium text-gray-500">メモ</th>
-    </tr></thead><tbody>${dRows || '<tr><td colspan="11" class="py-6 text-center text-sm text-gray-400">この年のデータはありません</td></tr>'}</tbody></table>
-    <div class="px-4 py-2 text-[10px] text-gray-400">※ サブスクは契約月から毎月の月額を自動計上（今月まで）。利益＝契約総額−割引−仕入。NUの売上・仕入は事業管理の売上・変動費（仕入:ウィッグ）にも「NUウィッグ」として合算されています${hasPrev ? '' : '。前年データがないため前年比は表示されません'}</div>
+      <th class="${thl}">販売日</th><th class="${thl}">顧客</th><th class="${thl}">カテゴリ</th><th class="${thl}">商品</th><th class="${thl}">区分</th>
+      <th class="${th}">価格</th><th class="${th}">オプション</th><th class="${th}">値引き</th><th class="${th}">仕入れ</th><th class="${th}">サブスク</th><th class="${th}">利益</th><th class="${th}">${y}年の売上</th>
+    </tr></thead><tbody>${dRows || '<tr><td colspan="12" class="py-6 text-center text-sm text-gray-400">この年のデータはありません</td></tr>'}</tbody></table>
+    <div class="px-4 py-2 text-[10px] text-gray-400 leading-relaxed">※ NU売上管理アプリと同じ計上ルール：一括は販売月に「価格＋オプション−値引き」、サブスクは契約期間中の毎月に月額（更新分を含む）、仕入れは販売月。今月より先のサブスクは「予定」として売上には入れていません。<br>※ NUの売上・仕入れは事業管理の売上・変動費（仕入:ウィッグ）にも「NUウィッグ」として合算されています${hasPrev ? '' : '。前年データがないため前年比は表示されません'}</div>
   </div>`;
 }
 
 function renderNuChart() {
   if (!document.getElementById('nuChart')) return;
-  const cc = chartColors(), all = nuContracts();
+  const cc = chartColors(), all = nuSales();
   const cur = nuMonthly(state.year, all), prev = nuMonthly(state.year - 1, all);
-  const now = new Date();
-  const upto = i => state.year < now.getFullYear() || (state.year === now.getFullYear() && i <= now.getMonth());
-  const sd = cur.map((m, i) => upto(i) ? m.sales : null), pd = cur.map((m, i) => upto(i) ? m.profit : null);
-  const hasPrev = prev.some(m => m.gross || m.cost);
+  const now = nuNowKey(), past = i => state.year * 12 + i <= now;
+  const line = (label, data, color, extra) => ({ label, data, borderColor: color, backgroundColor: color, borderWidth: 2, pointRadius: 3, tension: 0.3, cubicInterpolationMode: 'monotone', fill: false, spanGaps: false, ...extra });
   const ds = [
-    { label: '売上（割引後）', data: sd, borderColor: NU_COLOR, backgroundColor: NU_COLOR, borderWidth: 2.5, pointRadius: 4, tension: 0.3, cubicInterpolationMode: 'monotone', fill: false },
-    { label: '利益', data: pd, borderColor: '#1D9E75', backgroundColor: '#1D9E75', borderWidth: 2, pointRadius: 3, tension: 0.3, cubicInterpolationMode: 'monotone', fill: false },
+    line('売上', cur.map((m, i) => past(i) ? m.sales : null), NU_COLOR, { borderWidth: 2.5, pointRadius: 4 }),
+    line('利益', cur.map((m, i) => past(i) ? m.profit : null), '#1D9E75'),
   ];
-  if (hasPrev) ds.push({ label: `${state.year - 1}年 売上`, data: prev.map(m => m.sales), borderColor: '#9CA3AF', backgroundColor: '#9CA3AF', borderWidth: 2, borderDash: [5, 4], pointRadius: 2, tension: 0.3, cubicInterpolationMode: 'monotone', fill: false });
+  if (cur.some(m => m.plan)) ds.push(line('サブスク予定', cur.map((m, i) => past(i) ? (i === now % 12 && state.year * 12 + i === now ? m.sales : null) : m.plan), NU_COLOR, { borderDash: [3, 3], borderWidth: 1.5, pointRadius: 2, pointStyle: 'circle', backgroundColor: '#fff' }));
+  if (prev.some(m => m.sales || m.cost)) ds.push(line(`${state.year - 1}年 売上`, prev.map(m => m.sales), '#9CA3AF', { borderDash: [5, 4], pointRadius: 2 }));
   makeChart('nuChart', { type: 'line', data: { labels: MONTHS, datasets: ds }, options: { responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
-    plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `${c.dataset.label}: ${fmt(c.parsed.y)}` } } },
+    plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => c.parsed.y === null ? null : `${c.dataset.label}: ${fmt(c.parsed.y)}` } } },
     scales: { x: { ticks: { autoSkip: false, font: { size: 11 }, color: cc.tick }, grid: { display: false } }, y: { ticks: { callback: v => fmtMan(v), font: { size: 11 }, color: cc.tick }, grid: { color: cc.grid } } } } });
-  document.getElementById('legendNu').innerHTML = ds.map(d => `<span class="flex items-center gap-1"><span class="w-3 h-0.5 inline-block" style="background:${d.borderColor}"></span>${d.label}</span>`).join('');
+  document.getElementById('legendNu').innerHTML = ds.map(d => `<span class="flex items-center gap-1"><span class="w-3 inline-block" style="border-top:2px ${d.borderDash ? 'dashed' : 'solid'} ${d.borderColor}"></span>${d.label}</span>`).join('');
 }
 
 function bizSalesBreakdownHTML(m, pm) {
