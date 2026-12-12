@@ -244,7 +244,7 @@ function renderBiz(m) {
 // データ元：NU売上管理アプリ → スプレッドシート「NUウィッグ」シート（Apps Script 経由で rawData.nu に入る）
 // 計上ルールは NU売上管理アプリと同じ：
 // ・一括：販売日の月に「価格＋オプション−値引き」を売上、仕入れも販売日の月
-// ・サブスク：契約開始月〜契約終了月（更新分も含む）に毎月「月額」を売上。仕入れは販売日の月
+// ・サブスク：契約開始月〜契約終了月の前月まで（更新分も含む）毎月「月額」を売上。仕入れは販売日の月
 // ダッシュボードでは今月までを実績として計上し、今月より先のサブスクは「予定」として別に表示
 // NUの売上と仕入れは事業の「売上」「仕入:ウィッグ」に項目名「NUウィッグ」で自動合算
 const NU_COLOR = '#C0418A';
@@ -270,7 +270,8 @@ function nuSubKeys(s) {
   if (!s.isSub) return [];
   const ranges = [[s.subStart, s.subEnd], ...s.renewals.map(r => [r.start, r.end])];
   const keys = [];
-  ranges.forEach(([a, b]) => { const ka = nuYM(a), kb = nuYM(b); if (ka === null || kb === null) return; for (let k = ka; k <= kb; k++) keys.push(k); });
+  // NU売上管理アプリ（日本時間）と同じく、契約終了月は含めない（例：2026-04開始・終了2027-04 → 2026年4月〜2027年3月の12ヶ月）
+  ranges.forEach(([a, b]) => { const ka = nuYM(a), kb = nuYM(b); if (ka === null || kb === null) return; for (let k = ka; k < kb; k++) keys.push(k); });
   return keys;
 }
 // 1件を月ごとの計上に展開（future=今月より先）
